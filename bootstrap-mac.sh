@@ -15,8 +15,8 @@ MAJOR="$(sw_vers -productVersion | cut -d. -f1)"
 
 REVIEWED_COMMIT=1462de0cee407be248c25551ae2931a582ff652b
 if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    if [[ "$(git rev-parse HEAD)" != "$REVIEWED_COMMIT" ]] ||
-        ! git diff --quiet HEAD -- CoverUP.py coverup requirements.txt pyproject.toml; then
+    if ! git diff --quiet "$REVIEWED_COMMIT" -- CoverUP.py coverup requirements.txt pyproject.toml ||
+        [[ -n "$(git ls-files --others --exclude-standard -- CoverUP.py coverup requirements.txt pyproject.toml)" ]]; then
         printf 'Warning: source differs from the previously reviewed CoverUP snapshot; review it before processing private documents.\n' >&2
     fi
 fi
@@ -63,19 +63,16 @@ if ! is_python_ready "$PYTHON"; then
 fi
 is_python_ready "$PYTHON" || die 'Python 3.12 with a working tkinter module is required.'
 
-VENV="$ROOT/.venv"
-if [[ -e "$VENV" ]]; then
-    [[ -x "$VENV/bin/python" ]] || die 'Existing .venv is incomplete. Rename it and rerun.'
-    is_python_ready "$VENV/bin/python" || die 'Existing .venv is incompatible. Rename it and rerun.'
-else
-    "$PYTHON" -I -m venv "$VENV"
-fi
+# Use a fresh environment so unrelated packages and startup hooks cannot affect
+# the build or be changed by the installation below.
+BUILD_TMP="$(mktemp -d -t coverup-build)"
+trap 'rm -rf "$BUILD_TMP"' EXIT
+VENV="$BUILD_TMP/venv"
+"$PYTHON" -I -m venv "$VENV"
 VPY="$VENV/bin/python"
 
 # Pin both runtime and build dependencies, including hashes for the Apple Silicon
 # and Intel wheels fetched from PyPI. No package source distributions are built.
-BUILD_TMP="$(mktemp -d -t coverup-build)"
-trap 'rm -rf "$BUILD_TMP"' EXIT
 LOCK="$BUILD_TMP/requirements.txt"
 AGED_LOCK="$BUILD_TMP/requirements-aged.txt"
 WHEELHOUSE="$BUILD_TMP/wheels"
@@ -155,20 +152,24 @@ PIP_CONFIG_FILE=/dev/null "$VPY" -I -m pip --isolated --disable-pip-version-chec
     --index-url https://pypi.org/simple --only-binary=:all: --require-hashes \
     --dest "$WHEELHOUSE" -r "$AGED_LOCK"
 
-printf 'Installing verified wheels into .venv without contacting an index...\n'
+printf 'Installing verified wheels into the temporary environment without contacting an index...\n'
 PIP_CONFIG_FILE=/dev/null "$VPY" -I -m pip --isolated --disable-pip-version-check install \
     --no-index --find-links "$WHEELHOUSE" --only-binary=:all: --require-hashes \
     --force-reinstall -r "$AGED_LOCK"
 "$VPY" -I -m pip check
 
 printf 'Building CoverUP.app with PyInstaller...\n'
+# Keep every build in its own output directory; the generated spec and working
+# files live in the temporary directory and cannot overwrite local files.
+mkdir -p "$ROOT/dist"
+OUTPUT_DIR="$(mktemp -d "$ROOT/dist/coverup-macos.XXXXXXXX")"
 "$VPY" -I -m PyInstaller --noconfirm --clean --windowed --onedir \
     --name CoverUP --osx-bundle-identifier de.digidigital.coverup \
     --paths "$ROOT" --additional-hooks-dir "$ROOT/coverup/pyinstaller_hooks" \
-    --distpath "$ROOT/dist" --workpath "$ROOT/build" --specpath "$ROOT" \
+    --distpath "$OUTPUT_DIR" --workpath "$BUILD_TMP/build" --specpath "$BUILD_TMP" \
     "$ROOT/CoverUP.py"
 
-APP="$ROOT/dist/CoverUP.app"
+APP="$OUTPUT_DIR/CoverUP.app"
 [[ -x "$APP/Contents/MacOS/CoverUP" ]] || die 'PyInstaller did not produce the expected executable.'
 "$APP/Contents/MacOS/CoverUP" --version
 printf '\nBuild complete: %s\nTo launch: open "%s"\n' "$APP" "$APP"
