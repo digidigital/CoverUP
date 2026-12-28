@@ -12,7 +12,7 @@ import gc
 import io
 from concurrent.futures import ProcessPoolExecutor, wait as wait_futures
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageTk
 
 from coverup.utils import get_worker_count
 from coverup.i18n import _
@@ -102,7 +102,6 @@ class ImageContainer:
         size: Tuple of (height_pt, width_pt) for PDF output dimensions.
         height_in_pt: Height in PDF points for export.
         width_in_pt: Width in PDF points for export.
-        scaled_image: Current scaled version of the image for display.
         id: Graph element ID when displayed.
         rectangles: List of redaction rectangles as
                     [(start_coords, end_coords, color, graph_id), ...].
@@ -126,7 +125,7 @@ class ImageContainer:
         self.size = size
         self.height_in_pt = size[0]
         self.width_in_pt = size[1]
-        self.scaled_image = self.image
+        self.reduced_images = {}  # Smaller versions for low zoom levels
         self.id = None
 
         # List of rectangles: [(start_coords, end_coords, color, graph_id), ...]
@@ -134,13 +133,9 @@ class ImageContainer:
 
     def close(self):
         """Release all image resources held by this container."""
-        # Close scaled image if it's different from original
-        if self.scaled_image is not None and self.scaled_image is not self.image:
-            try:
-                self.scaled_image.close()
-            except Exception:
-                pass
-            self.scaled_image = None
+        for reduced in self.reduced_images.values():
+            reduced.close()
+        self.reduced_images = {}
         # Close the original image
         if self.image is not None:
             try:
@@ -154,8 +149,6 @@ class ImageContainer:
         ImageContainer.zoom_factor += number
         if ImageContainer.zoom_factor > 240:
             ImageContainer.zoom_factor = 240
-        else:
-            self.scale_image()
         return [ImageContainer.zoom_factor]
 
     def decrease_zoom(self, number=20):
@@ -163,22 +156,14 @@ class ImageContainer:
         ImageContainer.zoom_factor -= number
         if ImageContainer.zoom_factor < 20:
             ImageContainer.zoom_factor = 20
-        else:
-            self.scale_image()
         return [ImageContainer.zoom_factor]
 
-    def scale_image(self):
-        """Scale original size image for display in Graph element."""
-        # Close previous scaled image if it's not the original
-        if self.scaled_image is not self.image:
-            try:
-                self.scaled_image.close()
-            except Exception:
-                pass
+    @property
+    def scaled_size(self):
+        """Size (width, height) of the page in pixels at the current zoom level."""
         width, height = self.image.size
-        newwidth = int(width * ImageContainer.zoom_factor / 100)
-        newheight = int(height * ImageContainer.zoom_factor / 100)
-        self.scaled_image = self.image.resize((newwidth, newheight), resample=Image.Resampling.BILINEAR)
+        return (int(width * ImageContainer.zoom_factor / 100),
+                int(height * ImageContainer.zoom_factor / 100))
 
     def undo(self, window):
         """Go back in history. Remove last rectangle and redraw rectangles."""
@@ -187,13 +172,39 @@ class ImageContainer:
             window['-GRAPH-'].delete_figure(delete_id[3])
         return self
 
-    def data(self):
-        """Return bytes of scaled image."""
-        with io.BytesIO() as output:
-            self.scaled_image.save(output, format='PNG')
-            data = output.getvalue()
-            # Note: Don't cache - causes memory issues with large documents
-            return data
+    def scaled_region(self, region):
+        """Return a part of the scaled page. region is given in scaled pixels."""
+        if ImageContainer.zoom_factor == 100:
+            return self.image.crop(region)
+        source, reduction = self.image, 1
+        if ImageContainer.zoom_factor <= 50 and source.mode in ('L', 'RGB'):
+            # Start from a smaller version instead of scaling all pixels every time
+            reduction = 4 if ImageContainer.zoom_factor <= 25 else 2
+            if reduction not in self.reduced_images:
+                self.reduced_images[reduction] = self.image.reduce(reduction)
+            source = self.reduced_images[reduction]
+        left, top, right, bottom = region
+        factor_x = self.image.width / reduction / self.scaled_size[0]
+        factor_y = self.image.height / reduction / self.scaled_size[1]
+        return source.resize(
+            (right - left, bottom - top),
+            resample=Image.Resampling.BILINEAR,
+            box=(left * factor_x, top * factor_y,
+                 min(right * factor_x, source.width),
+                 min(bottom * factor_y, source.height))
+        )
+
+    def tk_photo(self, master, region):
+        """Return a part of the scaled page as Tk photo."""
+        image = self.scaled_region(region)
+        if image.mode in ('P', 'PA', 'LA'):
+            image = image.convert('RGBA')
+        elif image.mode not in ('1', 'L', 'RGB', 'RGBA'):
+            # Rare modes (e.g. 16 bit): let Tk decode a PNG
+            with io.BytesIO() as output:
+                image.save(output, format='PNG')
+                return ImageTk.PhotoImage(data=output.getvalue(), master=master)
+        return ImageTk.PhotoImage(image, master=master)
 
     def jpg(self, image, image_quality=85, scale=1):
         """
@@ -223,11 +234,6 @@ class ImageContainer:
         if scaled_image is not None:
             scaled_image.close()
         return data
-
-    def refresh(self):
-        """Update the scaled image and return self."""
-        self.scale_image()
-        return self
 
     def finalized_image(self, format='PIL', image_quality=92, scale=1):
         """

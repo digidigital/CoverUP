@@ -11,4 +11,4 @@ from PyInstaller.utils.hooks import collect_data_files
 datas = collect_data_files('coverup')
 
 # Hidden imports that PyInstaller might miss
-hiddenimports = ['PIL', 'tkinter']
+hiddenimports = ['PIL', 'PIL.ImageTk', 'tkinter']
