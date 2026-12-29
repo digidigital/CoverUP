@@ -175,3 +175,83 @@ def toggle_color(window, icons, fill_color):
     color_icon = icons['inkdrop_black'] if fill_color == 'black' else icons['inkdrop_white']
     window['CHANGE_COLOR'].update(data=color_icon)
     return fill_color
+
+
+# Toolbar buttons that show press feedback
+TOOLBAR_KEYS = (
+    'LOAD_PDF', 'SAVE_PDF', 'EXPORT_PAGE', 'UNDO', 'EDIT_MODE', 'DELETE_ALL',
+    'CHANGE_COLOR', 'TOGGLE_QUALITY', 'BACK', 'FORTH', 'ZOOM_IN', 'ZOOM_OUT', 'ABOUT',
+)
+PRESSED_BG_COLOR = 'dimgray'
+PRESS_FEEDBACK_MS = 120
+
+
+def flash_button(window, key):
+    """Darken a toolbar button for a moment, then restore its normal background."""
+    widget = window[key].Widget
+    widget.configure(background=PRESSED_BG_COLOR)
+    widget.update_idletasks()  # Paint now, before the action itself runs
+    # Timer instead of <ButtonRelease>: a file dialog may swallow the release event
+    widget.after(PRESS_FEEDBACK_MS,
+                 lambda: widget.configure(background=window[key].BackgroundColor))
+
+
+def bind_press_feedback(window):
+    """Give all toolbar buttons immediate visual feedback when pressed."""
+    for key in TOOLBAR_KEYS:
+        window[key].Widget.bind('<ButtonPress-1>',
+                                lambda _event, key=key: flash_button(window, key), add='+')
+
+
+def bind_shortcuts(window):
+    """Bind keyboard shortcuts and Ctrl + mouse wheel zoom."""
+    root = window.TKroot
+    page_input = window['-PAGE_NUM-'].Widget
+
+    def trigger(key):
+        if key in TOOLBAR_KEYS:
+            flash_button(window, key)
+        window.write_event_value(key, None)
+        return 'break'
+
+    def bind(sequences, key):
+        for sequence in sequences:
+            root.bind(sequence, lambda _event: trigger(key))
+
+    def bind_unless_typing(sequences, key):
+        """Bind keys that must keep their normal function in the page number field."""
+        def handler(_event):
+            if root.focus_get() is not page_input:
+                return trigger(key)
+        for sequence in sequences:
+            root.bind(sequence, handler)
+
+    def save(event):
+        # Check Shift explicitly, Caps Lock also produces an upper case 'S'
+        return trigger('EXPORT_PAGE' if event.state & 0x0001 else 'SAVE_PDF')
+
+    def wheel_zoom(event):
+        zoom_in = event.num == 4 or event.delta > 0
+        # Pass the mouse position, it stays fixed while zooming
+        window.write_event_value('ZOOM_IN' if zoom_in else 'ZOOM_OUT',
+                                 (event.x_root, event.y_root))
+        return 'break'
+
+    bind(('<Control-o>', '<Control-O>'), 'LOAD_PDF')
+    bind(('<Control-z>', '<Control-Z>'), 'UNDO')
+    bind(('<Control-plus>', '<Control-equal>', '<Control-KP_Add>'), 'ZOOM_IN')
+    bind(('<Control-minus>', '<Control-KP_Subtract>'), 'ZOOM_OUT')
+    bind(('<Control-Key-0>', '<Control-KP_0>'), 'ZOOM_RESET')
+    for sequence in ('<Control-s>', '<Control-S>'):
+        root.bind(sequence, save)
+    for sequence in ('<Control-MouseWheel>', '<Control-Button-4>', '<Control-Button-5>'):
+        root.bind(sequence, wheel_zoom)
+
+    bind_unless_typing(('<Left>', '<Prior>'), 'BACK')
+    bind_unless_typing(('<Right>', '<Next>'), 'FORTH')
+    bind_unless_typing(('<Key-e>', '<Key-E>'), 'EDIT_MODE')
+    bind_unless_typing(('<Key-c>', '<Key-C>'), 'CHANGE_COLOR')
+
+    # Leave the page number field with Enter or by clicking the page
+    page_input.bind('<Return>', lambda _event: root.focus_set(), add='+')
+    window['-GRAPH-'].Widget.bind('<ButtonPress-1>', lambda _event: root.focus_set(), add='+')

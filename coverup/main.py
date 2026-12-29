@@ -22,25 +22,14 @@ from appdirs import user_data_dir
 from coverup import __version__
 from coverup.image_container import ImageContainer, delete_all_rectangles, finalize_pages_chunked, close_all_pages
 from coverup.document_loader import load_document
+from coverup.page_view import PageView
 from coverup.workfile import WorkfileManager
 from coverup.ui import (
     get_fontpath, create_icons, create_app_icon, create_layout,
-    toggle_edit_mode, toggle_quality, toggle_color
+    toggle_edit_mode, toggle_quality, toggle_color,
+    bind_press_feedback, bind_shortcuts
 )
 from coverup.i18n import _, _plural
-
-
-def configure_canvas(event, canvas, frame_id, images, current_page):
-    """Adjust canvas size. Necessary to update scrollbars."""
-    try:
-        canvas.itemconfig(frame_id, width=images[current_page].scaled_image.width + 40)
-    except IndexError:
-        pass
-
-
-def configure_frame(event, canvas):
-    """Adjust scrollregion. Necessary to update scrollbars."""
-    canvas.configure(scrollregion=canvas.bbox("all"))
 
 
 def flip_to_page(window, images, page):
@@ -55,26 +44,17 @@ def flip_to_page(window, images, page):
         page = 0
 
     img = images[page]
-    scale_graph_to_image(window, img.refresh().image)
     load_image_to_graph(window, img)
     window['-PAGE_NUM-'].update(value=int(page) + 1)
     return page
 
 
-def load_image_to_graph(window, image, location=(0, 0)):
-    """Load image to Graph element and adjust position."""
+def load_image_to_graph(window, image):
+    """Load image to Graph element."""
     window['-GRAPH-'].erase()
-    id = window['-GRAPH-'].draw_image(data=image.data(), location=location)
-
-    scale_graph_to_image(window, image.scaled_image)
+    image.id = window.page_view.show(image)
     image.draw_rectangles_on_graph(window)
-    image.id = id
-    return id
-
-
-def scale_graph_to_image(window, image):
-    """Adjust Graph element size to the image (e.g. zoom actions)."""
-    window['-GRAPH-'].Widget.config(width=image.width, height=image.height)
+    return image.id
 
 
 def main():
@@ -168,9 +148,11 @@ def main():
         pass  # Ignore on non-Linux platforms
 
     # Detect changes of window size
-    frame_id = window['-GRAPH_COLUMN-'].Widget.frame_id
-    canvas = window['-GRAPH_COLUMN-'].Widget.canvas
     window.bind('<Configure>', 'Configure_Event')
+
+    window.page_view = PageView(window)
+    bind_press_feedback(window)
+    bind_shortcuts(window)
 
     # Load file from command line argument if provided
     if cli_file_path:
@@ -181,6 +163,7 @@ def main():
 
             # Erase graph and close existing images before loading new document
             window['-GRAPH-'].erase()
+            window.page_view.clear()
             close_all_pages(images)
             gc.collect()
 
@@ -212,12 +195,17 @@ def main():
     while True:
         event, values = window.read()
 
+        # Everything except further zoom steps needs the graph to be up to date
+        if event not in (sg.WINDOW_CLOSED, 'ZOOM_IN', 'ZOOM_OUT', 'ZOOM_RESET'):
+            window.page_view.flush()
+        elif event != sg.WINDOW_CLOSED:
+            window.page_view.zoom_anchor = values.get(event)
+
         if event in (sg.WINDOW_CLOSED, 'EXIT'):
             break
 
         elif event == 'Configure_Event':
-            configure_canvas(event, canvas, frame_id, images, current_page)
-            configure_frame(event, canvas)
+            window.page_view.update_layout()
 
         elif event == 'CHANGE_COLOR':
             fill_color = toggle_color(window, icons, fill_color)
@@ -273,6 +261,7 @@ def main():
 
                     # Erase graph and close existing images before loading new document
                     window['-GRAPH-'].erase()
+                    window.page_view.clear()
                     close_all_pages(images)
                     gc.collect()
 
@@ -310,13 +299,15 @@ def main():
 
             elif event == 'ZOOM_IN':
                 images[current_page].increase_zoom()
-                scale_graph_to_image(window, images[current_page].scaled_image)
-                load_image_to_graph(window, images[current_page])
+                window.page_view.schedule(lambda: load_image_to_graph(window, images[current_page]))
 
             elif event == 'ZOOM_OUT':
                 images[current_page].decrease_zoom()
-                scale_graph_to_image(window, images[current_page].scaled_image)
-                load_image_to_graph(window, images[current_page])
+                window.page_view.schedule(lambda: load_image_to_graph(window, images[current_page]))
+
+            elif event == 'ZOOM_RESET':
+                ImageContainer.zoom_factor = 100
+                window.page_view.schedule(lambda: load_image_to_graph(window, images[current_page]))
 
             elif event == 'FORTH':
                 current_page = flip_to_page(window, images, current_page + 1)
